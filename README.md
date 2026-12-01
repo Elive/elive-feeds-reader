@@ -1,6 +1,6 @@
 # Elive Feeds Reader
 
-A lightweight GTK3 desktop feeds reader, media watcher, git tracker, and notification watcher written in Perl.
+A lightweight Perl + GTK3 desktop feeds reader, media watcher, git tracker, and notification watcher written in Perl.
 
 ## Features
 
