@@ -4,14 +4,14 @@ A lightweight Perl + GTK3 desktop feeds reader, media watcher, git tracker, and 
 
 ## Features
 
+- **Smart desktop notifications**: Get alerted only about what matters—matching per-source or global "Always Watch" keywords/regex, newly pushed Git tags, or new media/feed items—with clickable notifications (including media previews) that jump straight to the item.
 - **Multiple source types**:
   - **RSS / Atom** feeds
   - **HTML pages** without RSS (regex-filtered link extraction)
   - **Media watchers** for image galleries, wallpapers, and YouTube channels/playlists with inline image previews
   - **Git repositories** tracking recent commits and newly published tags
 - **Smart views & categories**: All Unread, Watch Alerts, Starred, and custom sortable categories with per-source favicons.
-- **Keyword & regex alerts**: Per-source Watch regex and global "Always Watch" regex triggering critical desktop notifications.
-- **Background monitoring**: System tray icon with per-source update intervals and clickable notifications (with optional media thumbnails) that jump directly to the item.
+- **Background monitoring**: System tray icon with configurable per-source update intervals.
 - **Fast search & organization**: Instant keyword or `/regex/` filtering, auto-mark-as-read, pagination, and automatic pruning of old read articles.
 - **Portable config & cache**: JSON configuration (`~/.config/rss-watcher-perl-gtk/config.json`) with import/export, and SQLite/media/favicon cache (`~/.cache/rss-watcher-perl-gtk/`).
 
