@@ -1,4 +1,4 @@
-# Elive Feeds Reader
+# News / Feeds Reader
 
 A lightweight Perl + GTK3 desktop feeds reader, media watcher, git tracker, and notification watcher written in Perl.
 
