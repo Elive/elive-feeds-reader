@@ -19,7 +19,8 @@
 #   - JSON configuration (~/.config/rss-watcher-perl-gtk/config.json), SQLite/media/
 #     favicon cache (~/.cache/rss-watcher-perl-gtk/), and JSON import/export
 #   - Keyboard shortcuts: F5/Ctrl+R (update), Ctrl+F (search), n/j & p/k (next/prev
-#     unread), m (toggle read), o (open link), Ctrl+Q (quit); -d/--debug for logs
+#     unread), m (toggle read), o (open link), Ctrl+Q (quit); -d/--debug for logs,
+#     --minimized/-m to start minimized in the system tray
 #
 # Dependencies on Debian (Trixie):
 #   Required Perl packages:
@@ -67,9 +68,13 @@ use File::Path qw(make_path remove_tree);
 use File::Copy qw(move);
 use Getopt::Long qw(GetOptions);
 
-my $DEBUG = 0;
+my $DEBUG     = 0;
+my $MINIMIZED = 0;
 Getopt::Long::Configure('pass_through');
-GetOptions('debug|d' => \$DEBUG);
+GetOptions(
+    'debug|d'     => \$DEBUG,
+    'minimized|m' => \$MINIMIZED,
+);
 
 sub debug_log {
     return unless $DEBUG;
@@ -5109,11 +5114,23 @@ prune_old_items();
 setup_systray();
 $current_node_type = 'smart';
 $current_node_id   = VIEW_ALL_UNREAD;
+if ($MINIMIZED && $status_icon) {
+    $in_tray = 1;
+}
 load_sources();
 load_current_items();
-debug_log("Startup ready: auto_mark_read=$auto_mark_read, items_limit=$items_limit, prune_days=$prune_days, always_watch_enabled=$always_watch_enabled, systray=" . ($status_icon ? 'enabled' : 'disabled'));
+debug_log("Startup ready: auto_mark_read=$auto_mark_read, items_limit=$items_limit, prune_days=$prune_days, always_watch_enabled=$always_watch_enabled, minimized=$MINIMIZED, systray=" . ($status_icon ? 'enabled' : 'disabled'));
 set_status("Ready. Config: $config_file");
-$window->show_all();
+if ($MINIMIZED) {
+    if ($status_icon) {
+        debug_log("Starting minimized in systray");
+    } else {
+        $window->iconify();
+        $window->show_all();
+    }
+} else {
+    $window->show_all();
+}
 Glib::Timeout->add(150, sub {
     update_due_sources();
     schedule_missing_favicons();
