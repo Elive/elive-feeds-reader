@@ -29,6 +29,9 @@ A lightweight Perl + GTK3 desktop feeds reader, media watcher, git tracker, and 
 ### YouTube Channels & Playlists
 ![YouTube Feeds](screenshots/interface-youtube.webp)
 
+### Watch Alerts & Desktop Notifications
+![Watch Notification Popup](screenshots/interface-popup-watching.webp)
+
 ## Installation (Debian)
 
 ```bash
