@@ -15,6 +15,9 @@
 #   - Per-source and global "Always Watch" regex alerts with critical notifications
 #   - System tray icon for background monitoring on configurable per-source intervals
 #   - Desktop notifications (clickable to jump to the item, with optional media image)
+#     - "Mark as read" action directly from the notification popup
+#   - Lightweight markup rendering of article contents in the reader (headings,
+#     bold, italics, lists, quotes, code blocks and clickable links)
 #   - Fast keyword and /regex/ search, auto-mark-as-read, pagination, and auto-pruning
 #   - JSON configuration (~/.config/rss-watcher-perl-gtk/config.json), SQLite/media/
 #     favicon cache (~/.cache/rss-watcher-perl-gtk/), and JSON import/export
@@ -661,6 +664,11 @@ use constant {
 my ($window, $store_sources, $view_sources, $store_items, $view_items, $text_view, $scroll_text, $text_buffer, $link_tag);
 my ($status_icon, $statusbar, $status_ctx, $btn_open_link, $btn_unread_only, $btn_watch_only, $btn_auto_read);
 my ($search_entry, $btn_load_more, $col_star);
+my %link_tag_by_url;       # URL -> Gtk3::TextTag (cached link tags)
+my %link_url_by_tag;       # Gtk3::TextTag -> URL
+my %style_tag_cache;       # cached style tags (bold, italic, mono, ...)
+my @text_tags_alive;       # keeps tag objects alive
+my $suppress_search_reload = 0;
 my $current_node_type     = undef; # 'smart', 'category', 'source'
 my $current_node_id       = undef;
 my $current_item_link     = '';
@@ -950,6 +958,7 @@ $search_entry->signal_connect('icon-release' => sub {
     $entry->set_text('') if $pos eq 'secondary';
 });
 $search_entry->signal_connect(changed => sub {
+    return if $suppress_search_reload;
     $search_query = $search_entry->get_text();
     Glib::Source->remove($search_timer_id) if defined $search_timer_id;
     $search_timer_id = Glib::Timeout->add(200, sub {
@@ -1069,7 +1078,7 @@ $text_view->signal_connect('motion-notify-event' => sub {
     my ($bx, $by) = $text_view->window_to_buffer_coords('text', int($event->x), int($event->y));
     my @res = $text_view->get_iter_at_location($bx, $by);
     my ($hit, $iter) = @res == 2 ? @res : (@res == 1 && ref($res[0])) ? (1, $res[0]) : (0, undef);
-    my $over_link = ($hit && $iter && $iter->has_tag($link_tag)) ? 1 : 0;
+    my $over_link = ($hit && $iter && (defined(link_url_at_iter($iter)) || $iter->has_tag($link_tag))) ? 1 : 0;
     if ($over_link != $was_over_link) {
         $was_over_link = $over_link;
         if (my $win = $text_view->get_window('text')) {
@@ -1093,14 +1102,18 @@ $text_view->signal_connect('button-release-event' => sub {
     my ($bx, $by) = $text_view->window_to_buffer_coords('text', int($event->x), int($event->y));
     my @res = $text_view->get_iter_at_location($bx, $by);
     my ($hit, $iter) = @res == 2 ? @res : (@res == 1 && ref($res[0])) ? (1, $res[0]) : (0, undef);
-    return FALSE unless $hit && $iter && $iter->has_tag($link_tag);
+    return FALSE unless $hit && $iter;
 
-    my $start = $iter->copy();
-    $start->backward_to_tag_toggle($link_tag) unless $start->starts_tag($link_tag);
-    my $end = $iter->copy();
-    $end->forward_to_tag_toggle($link_tag);
-
-    my $url = $text_buffer->get_text($start, $end, FALSE);
+    # Prefer per-URL link tags (markup rendering); fall back to the legacy
+    # plain-text link tag where the URL is the visible text itself.
+    my $url = link_url_at_iter($iter);
+    if (!$url && $iter->has_tag($link_tag)) {
+        my $start = $iter->copy();
+        $start->backward_to_tag_toggle($link_tag) unless $start->starts_tag($link_tag);
+        my $end = $iter->copy();
+        $end->forward_to_tag_toggle($link_tag);
+        $url = $text_buffer->get_text($start, $end, FALSE);
+    }
     open_url($url) if $url && $url =~ m{^https?://}i;
     return FALSE;
 });
@@ -2093,6 +2106,157 @@ sub insert_text_with_links {
     }
 }
 
+# --- LIGHTWEIGHT MARKUP RENDERING ---
+# Article contents are stored as a small markdown-like markup instead of raw
+# HTML: headings ("# ", "## ", "### "), **bold**, *italic*, `code`, ``` code
+# blocks, "• " list items, "> " quotes and [label](url) links. It is small in
+# the database, regex-search friendly and rendered with Gtk3::TextTags.
+
+sub content_uses_markup {
+    my ($t) = @_;
+    return 0 unless defined $t && length($t);
+    return 1 if $t =~ /^#{1,3} \S/m;
+    return 1 if $t =~ /\*\*[^*\n]+\*\*/;
+    return 1 if $t =~ /\[[^\]\n]+\]\(https?:\/\/[^\)\s]+\)/;
+    return 1 if $t =~ /^```/m;
+    return 1 if $t =~ /^• /m;
+    return 1 if $t =~ /^> \S/m;
+    return 0;
+}
+
+sub get_style_tag {
+    my ($key, %props) = @_;
+    my $tag = $style_tag_cache{$key};
+    return $tag if $tag;
+    $tag = $text_buffer->create_tag(undef, %props);
+    push @text_tags_alive, $tag;
+    $style_tag_cache{$key} = $tag;
+    return $tag;
+}
+
+sub get_or_create_link_tag {
+    my ($url) = @_;
+    my $tag = $link_tag_by_url{$url};
+    return $tag if $tag;
+    $tag = $text_buffer->create_tag(undef, foreground => '#1a5fb4', underline => 'single');
+    push @text_tags_alive, $tag;
+    $link_tag_by_url{$url} = $tag;
+    $link_url_by_tag{$tag} = $url;
+    return $tag;
+}
+
+sub link_url_at_iter {
+    my ($iter) = @_;
+    return undef unless $iter;
+    for my $t ($iter->get_tags()) {
+        my $url = $link_url_by_tag{$t};
+        return $url if defined $url;
+    }
+    return undef;
+}
+
+sub insert_link_text {
+    my ($buffer, $iter, $label, $url) = @_;
+    return unless defined $url && length($url);
+    my $start = $iter->copy();
+    $buffer->insert($iter, (defined $label && length($label)) ? $label : $url);
+    $buffer->apply_tag(get_or_create_link_tag($url), $start, $iter);
+}
+
+sub insert_inline_markup {
+    my ($buffer, $iter, $text) = @_;
+    return unless defined $text && length($text);
+    my $pos = 0;
+    while ($text =~ m{
+        \[ ([^\]\n]+) \] \( (https?://[^)\s]+) \)   # 1=label  2=url (link)
+      | \*\* ( .+? ) \*\*                            # 3=bold
+      | (?<!\*) \* ( [^*\s][^*]*? ) \* (?!\*)        # 4=italic
+      | ` ( [^`\n]+ ) `                              # 5=code
+      | ( https?://[^\s<>"\)\]]+ )                   # 6=bare URL
+    }gx) {
+        my $m_start = $-[0];
+        if ($m_start > $pos) {
+            $buffer->insert($iter, substr($text, $pos, $m_start - $pos));
+        }
+        if (defined $1) {
+            insert_link_text($buffer, $iter, $1, $2);
+            $pos = $+[0];
+        } elsif (defined $3) {
+            my $start = $iter->copy();
+            $buffer->insert($iter, $3);
+            $buffer->apply_tag(get_style_tag('bold', weight => 700), $start, $iter);
+            $pos = $+[0];
+        } elsif (defined $4) {
+            my $start = $iter->copy();
+            $buffer->insert($iter, $4);
+            $buffer->apply_tag(get_style_tag('italic', style => 'italic'), $start, $iter);
+            $pos = $+[0];
+        } elsif (defined $5) {
+            my $start = $iter->copy();
+            $buffer->insert($iter, $5);
+            $buffer->apply_tag(get_style_tag('mono', family => 'monospace'), $start, $iter);
+            $pos = $+[0];
+        } else {
+            my $url = $6;
+            $url =~ s/[.,;:!?)\]]+$//;
+            insert_link_text($buffer, $iter, $url, $url);
+            # Keep trailing punctuation as normal text
+            $pos = $-[0] + length($url);
+            pos($text) = $pos;
+        }
+    }
+    if ($pos < length($text)) {
+        $buffer->insert($iter, substr($text, $pos));
+    }
+}
+
+sub insert_markup {
+    my ($buffer, $iter, $markup) = @_;
+    return unless defined $markup && length($markup);
+
+    my $in_code = 0;
+    for my $line (split /\n/, $markup, -1) {
+        if ($line =~ /^```\s*$/) {
+            $in_code = !$in_code;
+            next;
+        }
+        if ($in_code) {
+            my $start = $iter->copy();
+            $buffer->insert($iter, $line . "\n");
+            $buffer->apply_tag(get_style_tag('mono', family => 'monospace'), $start, $iter);
+            next;
+        }
+        if ($line =~ /^\s*$/) {
+            $buffer->insert($iter, "\n");
+            next;
+        }
+        if ($line =~ s/^#{1,3}\s+//) {
+            my $start = $iter->copy();
+            insert_inline_markup($buffer, $iter, $line);
+            $buffer->apply_tag(get_style_tag('heading', weight => 700, scale => 1.2), $start, $iter);
+            $buffer->insert($iter, "\n\n");
+            next;
+        }
+        if ($line =~ s/^>\s?//) {
+            my $start = $iter->copy();
+            insert_inline_markup($buffer, $iter, $line);
+            $buffer->apply_tag(get_style_tag('quote', style => 'italic', foreground => '#5f6b76', left_margin => 20), $start, $iter);
+            $buffer->insert($iter, "\n");
+            next;
+        }
+        if ($line =~ s/^•\s+//) {
+            my $start = $iter->copy();
+            $buffer->insert($iter, "• ");
+            insert_inline_markup($buffer, $iter, $line);
+            $buffer->apply_tag(get_style_tag('list', left_margin => 16), $start, $iter);
+            $buffer->insert($iter, "\n");
+            next;
+        }
+        insert_inline_markup($buffer, $iter, $line);
+        $buffer->insert($iter, "\n");
+    }
+}
+
 sub display_item {
     my ($item_id, $iter) = @_;
     my $row = $dbh->selectrow_hashref("SELECT * FROM items WHERE id = ?", undef, $item_id);
@@ -2111,7 +2275,11 @@ sub display_item {
     clear_viewer_media_state();
     $text_buffer->set_text("");
     my $end_iter = $text_buffer->get_end_iter();
-    $text_buffer->insert($end_iter, "TITLE: $row->{title}\nLINK: ");
+    {
+        my $start = $end_iter->copy();
+        $text_buffer->insert($end_iter, "TITLE: $row->{title}\nLINK: ");
+        $text_buffer->apply_tag(get_style_tag('viewer-title', weight => 700), $start, $end_iter);
+    }
     if ($current_item_link =~ m{^https?://}i) {
         insert_tagged_link($text_buffer, $end_iter, $current_item_link);
     } else {
@@ -2173,7 +2341,12 @@ sub display_item {
         }
     }
 
-    insert_text_with_links($text_buffer, $end_iter, $row->{content} // "No content.");
+    my $content = $row->{content} // "No content.";
+    if (content_uses_markup($content)) {
+        insert_markup($text_buffer, $end_iter, $content);
+    } else {
+        insert_text_with_links($text_buffer, $end_iter, $content);
+    }
 
     if ($auto_mark_read && !$suppress_auto_read) {
         # Mark as read and as last read news item for the source
@@ -2367,6 +2540,122 @@ sub strip_html {
     $html =~ s/\n{3,}/\n\n/g;
     $html =~ s/^\s+|\s+$//g;
     return $html;
+}
+
+# Convert an HTML article body into the lightweight markup used by the reader
+# (headings, bold, italics, lists, quotes, code, [label](url) links).
+# Falls back to the plain-text stripper when the input is not HTML or cannot
+# be parsed.
+sub html_to_markup {
+    my ($html, $base_url) = @_;
+    return '' unless defined $html && length($html);
+    return strip_html($html) if $html !~ /<\w+[\s>\/]/;
+
+    my $text = eval {
+        my $parser = XML::LibXML->new(recover => 2, no_blanks => 1);
+        my $doc = $parser->load_html(string => $html);
+        my $out = html_node_to_markup($doc->documentElement(), $base_url);
+        undef $doc;
+        undef $parser;
+        $out;
+    };
+    if ($@ || !defined $text) {
+        return strip_html($html);
+    }
+    $text =~ s/[ \t]+\n/\n/g;
+    $text =~ s/\n{3,}/\n\n/g;
+    $text =~ s/^\s+|\s+$//g;
+    return $text;
+}
+
+sub html_children_markup {
+    my ($node, $base_url) = @_;
+    my $out = '';
+    for my $child ($node->childNodes()) {
+        $out .= html_node_to_markup($child, $base_url);
+    }
+    return $out;
+}
+
+sub html_node_to_markup {
+    my ($node, $base_url) = @_;
+    return '' unless defined $node;
+    my $type = $node->nodeType;
+    if ($type == 3 || $type == 4) { # text / cdata
+        my $t = $node->textContent // '';
+        $t =~ s/\s+/ /g;
+        return $t;
+    }
+    return '' unless $type == 1; # element
+    my $tag = lc($node->nodeName // '');
+    return '' if $tag =~ /^(?:head|script|style|noscript|iframe|form|svg|nav|button|select|textarea)$/;
+
+    if ($tag =~ /^h([1-6])$/) {
+        my $level = $1 <= 3 ? $1 : 3;
+        my $t = html_children_markup($node, $base_url);
+        $t =~ s/^\s+|\s+$//g;
+        return length($t) ? "\n\n" . ('#' x $level) . " $t\n\n" : '';
+    }
+    if ($tag eq 'br') {
+        return "\n";
+    }
+    if ($tag eq 'p' || $tag eq 'div' || $tag eq 'section' || $tag eq 'article') {
+        return "\n\n" . html_children_markup($node, $base_url) . "\n\n";
+    }
+    if ($tag eq 'ul' || $tag eq 'ol') {
+        return "\n" . html_children_markup($node, $base_url) . "\n";
+    }
+    if ($tag eq 'li') {
+        return "\n• " . html_children_markup($node, $base_url);
+    }
+    if ($tag eq 'blockquote') {
+        my $t = html_children_markup($node, $base_url);
+        $t =~ s/^\s+|\s+$//g;
+        $t =~ s/^/> /mg;
+        return "\n\n$t\n\n";
+    }
+    if ($tag eq 'pre') {
+        my $t = $node->textContent // '';
+        $t =~ s/^\s+|\s+$//g;
+        return "\n\n```\n$t\n```\n\n";
+    }
+    if ($tag eq 'code') {
+        my $t = html_children_markup($node, $base_url);
+        return "`$t`";
+    }
+    if ($tag eq 'b' || $tag eq 'strong') {
+        my $t = html_children_markup($node, $base_url);
+        $t =~ s/^\s+|\s+$//g;
+        return length($t) ? "**$t**" : '';
+    }
+    if ($tag eq 'i' || $tag eq 'em') {
+        my $t = html_children_markup($node, $base_url);
+        return length($t) ? "*$t*" : '';
+    }
+    if ($tag eq 'a') {
+        my $href = $node->getAttribute('href') // '';
+        my $t = html_children_markup($node, $base_url);
+        $t =~ s/^\s+|\s+$//g;
+        return $t unless length($t);
+        if (length($href)) {
+            my $abs = eval { URI->new_abs($href, $base_url)->as_string } // $href;
+            return "[$t]($abs)" if defined $abs && $abs =~ m{^https?://}i;
+        }
+        return $t;
+    }
+    if ($tag eq 'img' || $tag eq 'video' || $tag eq 'audio') {
+        return ''; # media previews are handled separately by the viewer
+    }
+    if ($tag eq 'hr') {
+        return "\n\n" . ('-' x 40) . "\n\n";
+    }
+    if ($tag eq 'td' || $tag eq 'th') {
+        return html_children_markup($node, $base_url) . "\t";
+    }
+    if ($tag eq 'tr') {
+        return html_children_markup($node, $base_url) . "\n";
+    }
+    return html_children_markup($node, $base_url);
 }
 
 sub compile_regex {
@@ -3358,7 +3647,7 @@ sub run_feed_job_in_worker {
                     media_url  => $media_url,
                     media_type => $media_type,
                     pub_date   => parse_pub_date($date_raw),
-                    content    => strip_html($body)
+                    content    => html_to_markup($body, $fetch_url)
                 };
             }
             undef @nodes;
@@ -4107,7 +4396,7 @@ sub open_notification_item {
     my ($item_id, $source_id) = @_;
 
     my $item = defined($item_id)
-        ? $dbh->selectrow_hashref("SELECT id, source_id, is_read, is_watched FROM items WHERE id = ?", undef, $item_id)
+        ? $dbh->selectrow_hashref("SELECT id, source_id, pub_date, is_read, is_watched FROM items WHERE id = ?", undef, $item_id)
         : undef;
 
     my $target_source_id = $item ? $item->{source_id} : $source_id;
@@ -4129,27 +4418,34 @@ sub open_notification_item {
         return;
     }
 
-    # Avoid redundant reloads when resetting filters that would hide the item
+    # Reset node/filters/search first (without triggering intermediate reloads),
+    # then load the target source and select the exact notification item.
     $current_node_type = undef;
     $current_node_id   = undef;
 
     if ($item) {
         if ($filter_unread && $item->{is_read}) {
             $filter_unread = 0;
+            $suppress_search_reload = 1;
             $btn_unread_only->set_active(FALSE);
+            $suppress_search_reload = 0;
         }
         if ($filter_watch && !$item->{is_watched}) {
             $filter_watch = 0;
+            $suppress_search_reload = 1;
             $btn_watch_only->set_active(FALSE);
+            $suppress_search_reload = 0;
         }
     }
     if (length($search_query)) {
         $search_query = '';
+        $suppress_search_reload = 1;
         $search_entry->set_text('');
-        if (defined $search_timer_id) {
-            Glib::Source->remove($search_timer_id);
-            $search_timer_id = undef;
-        }
+        # Remove any pending debounced search reload: it would rebuild the item
+        # list a moment later and jump away from the notification item.
+        Glib::Source->remove($search_timer_id) if defined $search_timer_id;
+        $search_timer_id = undef;
+        $suppress_search_reload = 0;
     }
 
     # Expand the source's category so load_sources() selects the source in the tree
@@ -4161,6 +4457,18 @@ sub open_notification_item {
 
     $current_node_type = 'source';
     $current_node_id   = $src->{id};
+
+    # Make sure the target item is inside the current page limit
+    my $saved_limit = $current_limit;
+    if ($item && $items_limit > 0) {
+        my $pub = $item->{pub_date} || 0;
+        my ($rank) = $dbh->selectrow_array("
+            SELECT COUNT(*) + 1 FROM items
+            WHERE source_id = ? AND (pub_date > ? OR (pub_date = ? AND id > ?))
+        ", undef, $src->{id}, $pub, $pub, $item->{id});
+        $current_limit = $rank if defined $rank && $rank > $current_limit;
+    }
+
     load_sources();
 
     my ($src_model, $src_iter) = $view_sources->get_selection()->get_selected();
@@ -4169,7 +4477,8 @@ sub open_notification_item {
         $view_sources->scroll_to_cell($src_path, undef, TRUE, 0.5, 0.0) if $src_path;
     }
 
-    load_items('source', $src->{id});
+    load_items('source', $src->{id}, { keep_limit => 1 });
+    $current_limit = $saved_limit;
 
     my $target_iter;
     my $iter = $store_items->get_iter_first();
@@ -4189,6 +4498,18 @@ sub open_notification_item {
         my $path = $store_items->get_path($target_iter);
         $view_items->get_selection()->select_iter($target_iter);
         $view_items->scroll_to_cell($path, undef, TRUE, 0.5, 0.0);
+        # Re-scroll once the window has been fully mapped/allocated (e.g. when
+        # coming back from the system tray) so the item is really centered.
+        Glib::Timeout->add(150, sub {
+            return FALSE if $in_tray;
+            eval {
+                my ($m, $sel) = $view_items->get_selection()->get_selected();
+                return unless $sel && $m->get($sel, 0) == $store_items->get($target_iter, 0);
+                my $p = $store_items->get_path($target_iter);
+                $view_items->scroll_to_cell($p, undef, TRUE, 0.5, 0.0) if $p;
+            };
+            return FALSE;
+        });
         $view_items->grab_focus();
     } elsif ($item) {
         display_item($item->{id}, undef);
@@ -4218,6 +4539,7 @@ sub send_notification {
     my $watch_action = (defined($item_id) || defined($source_id)) && notify_send_supports_action();
     if ($watch_action) {
         push @cmd, '-A', 'default=Open';
+        push @cmd, '-A', 'read=Mark as read' if defined $item_id;
     }
     push @cmd, '--', $title, $body;
 
@@ -4274,8 +4596,16 @@ sub send_notification {
                 delete $active_notifications{$pid};
                 $buf =~ s/^\s+|\s+$//g;
                 if (length($buf)) {
-                    debug_log("Notification clicked (action='$buf', item_id=" . ($item_id // 'undef') . ", source_id=" . ($source_id // 'undef') . ")");
-                    open_notification_item($item_id, $source_id);
+                    debug_log("Notification action='$buf' (item_id=" . ($item_id // 'undef') . ", source_id=" . ($source_id // 'undef') . ")");
+                    if ($buf eq 'read' && defined $item_id) {
+                        $dbh->do("UPDATE items SET is_read = 1 WHERE id = ?", undef, $item_id);
+                        load_sources();
+                        load_current_items({ keep_limit => 1, keep_scroll => 1 })
+                            if defined $current_node_type && defined $current_node_id && !$in_tray;
+                        set_status("Marked notification item as read.");
+                    } else {
+                        open_notification_item($item_id, $source_id);
+                    }
                 }
                 return FALSE;
             } else {
