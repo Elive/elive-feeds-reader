@@ -2107,6 +2107,18 @@ sub insert_tagged_link {
     $buffer->delete_mark($mark);
 }
 
+# Insert $text at $iter and apply $tag over the inserted range. A mark is used
+# to remember the start position: any buffer modification (inserts included)
+# invalidates all previously created iterators, including copies.
+sub insert_tagged_text {
+    my ($buffer, $iter, $text, $tag) = @_;
+    my $mark = $buffer->create_mark(undef, $iter, TRUE);
+    $buffer->insert($iter, $text);
+    my $start = $buffer->get_iter_at_mark($mark);
+    $buffer->apply_tag($tag, $start, $iter);
+    $buffer->delete_mark($mark);
+}
+
 sub insert_text_with_links {
     my ($buffer, $iter, $text) = @_;
     return unless defined $text && length($text);
@@ -2182,9 +2194,8 @@ sub link_url_at_iter {
 sub insert_link_text {
     my ($buffer, $iter, $label, $url) = @_;
     return unless defined $url && length($url);
-    my $start = $iter->copy();
-    $buffer->insert($iter, (defined $label && length($label)) ? $label : $url);
-    $buffer->apply_tag(get_or_create_link_tag($url), $start, $iter);
+    my $text = (defined $label && length($label)) ? $label : $url;
+    insert_tagged_text($buffer, $iter, $text, get_or_create_link_tag($url));
 }
 
 sub insert_inline_markup {
@@ -2206,19 +2217,13 @@ sub insert_inline_markup {
             insert_link_text($buffer, $iter, $1, $2);
             $pos = $+[0];
         } elsif (defined $3) {
-            my $start = $iter->copy();
-            $buffer->insert($iter, $3);
-            $buffer->apply_tag(get_style_tag('bold', weight => 700), $start, $iter);
+            insert_tagged_text($buffer, $iter, $3, get_style_tag('bold', weight => 700));
             $pos = $+[0];
         } elsif (defined $4) {
-            my $start = $iter->copy();
-            $buffer->insert($iter, $4);
-            $buffer->apply_tag(get_style_tag('italic', style => 'italic'), $start, $iter);
+            insert_tagged_text($buffer, $iter, $4, get_style_tag('italic', style => 'italic'));
             $pos = $+[0];
         } elsif (defined $5) {
-            my $start = $iter->copy();
-            $buffer->insert($iter, $5);
-            $buffer->apply_tag(get_style_tag('mono', family => 'monospace'), $start, $iter);
+            insert_tagged_text($buffer, $iter, $5, get_style_tag('mono', family => 'monospace'));
             $pos = $+[0];
         } else {
             my $url = $6;
@@ -2245,9 +2250,7 @@ sub insert_markup {
             next;
         }
         if ($in_code) {
-            my $start = $iter->copy();
-            $buffer->insert($iter, $line . "\n");
-            $buffer->apply_tag(get_style_tag('mono', family => 'monospace'), $start, $iter);
+            insert_tagged_text($buffer, $iter, $line . "\n", get_style_tag('mono', family => 'monospace'));
             next;
         }
         if ($line =~ /^\s*$/) {
@@ -2255,24 +2258,30 @@ sub insert_markup {
             next;
         }
         if ($line =~ s/^#{1,3}\s+//) {
-            my $start = $iter->copy();
+            my $mark = $buffer->create_mark(undef, $iter, TRUE);
             insert_inline_markup($buffer, $iter, $line);
+            my $start = $buffer->get_iter_at_mark($mark);
             $buffer->apply_tag(get_style_tag('heading', weight => 700, scale => 1.2), $start, $iter);
+            $buffer->delete_mark($mark);
             $buffer->insert($iter, "\n\n");
             next;
         }
         if ($line =~ s/^>\s?//) {
-            my $start = $iter->copy();
+            my $mark = $buffer->create_mark(undef, $iter, TRUE);
             insert_inline_markup($buffer, $iter, $line);
+            my $start = $buffer->get_iter_at_mark($mark);
             $buffer->apply_tag(get_style_tag('quote', style => 'italic', foreground => '#5f6b76', left_margin => 20), $start, $iter);
+            $buffer->delete_mark($mark);
             $buffer->insert($iter, "\n");
             next;
         }
         if ($line =~ s/^•\s+//) {
-            my $start = $iter->copy();
+            my $mark = $buffer->create_mark(undef, $iter, TRUE);
             $buffer->insert($iter, "• ");
             insert_inline_markup($buffer, $iter, $line);
+            my $start = $buffer->get_iter_at_mark($mark);
             $buffer->apply_tag(get_style_tag('list', left_margin => 16), $start, $iter);
+            $buffer->delete_mark($mark);
             $buffer->insert($iter, "\n");
             next;
         }
@@ -2301,11 +2310,8 @@ sub display_item {
     clear_viewer_media_state();
     $text_buffer->set_text("");
     my $end_iter = $text_buffer->get_end_iter();
-    {
-        my $start = $end_iter->copy();
-        $text_buffer->insert($end_iter, "TITLE: $row->{title}\nLINK: ");
-        $text_buffer->apply_tag(get_style_tag('viewer-title', weight => 700), $start, $end_iter);
-    }
+    insert_tagged_text($text_buffer, $end_iter, "TITLE: $row->{title}\nLINK: ",
+        get_style_tag('viewer-title', weight => 700));
     if ($current_item_link =~ m{^https?://}i) {
         insert_tagged_link($text_buffer, $end_iter, $current_item_link);
     } else {
@@ -2334,6 +2340,7 @@ sub display_item {
                 $text_buffer->create_mark('media_end', $end_iter, TRUE);
                 $displayed_media_path  = $cache_path;
                 $displayed_media_width = $target_w;
+                $end_iter = $text_buffer->get_end_iter();
             }
         } elsif ($media_url =~ m{^https?://}i) {
             my $mark_start = $text_buffer->create_mark('media_start', $end_iter, TRUE);
@@ -3470,12 +3477,12 @@ sub run_feed_job_in_worker {
                 my $abs_img;
                 if ($img_node) {
                     my $src = $img_node->getAttribute('src');
-                    $abs_img = eval { URI->new_abs($src, $fetch_url)->as_string } if defined $src && length($src);
+                    $abs_img = (eval { URI->new_abs($src, $fetch_url)->as_string } // '') if defined $src && length($src);
                 }
 
                 my ($vid_node) = $a->findnodes('.//video');
                 my $vid_poster = $vid_node ? ($vid_node->getAttribute('poster') // '') : '';
-                $vid_poster = eval { URI->new_abs($vid_poster, $fetch_url)->as_string } if length($vid_poster);
+                $vid_poster = (eval { URI->new_abs($vid_poster, $fetch_url)->as_string } // '') if length($vid_poster);
 
                 my $hint = extract_media_hint_from_url($abs_href);
                 my ($media_url, $media_type) = ('', '');
@@ -3540,8 +3547,8 @@ sub run_feed_job_in_worker {
             foreach my $vid ($doc->findnodes('//video')) {
                 my $src = $vid->getAttribute('src') || $vid->findvalue('./source[@src]/@src') || '';
                 my $poster = $vid->getAttribute('poster') || '';
-                my $abs_src = length($src) ? eval { URI->new_abs($src, $fetch_url)->as_string } : '';
-                my $abs_poster = length($poster) ? eval { URI->new_abs($poster, $fetch_url)->as_string } : '';
+                my $abs_src = length($src) ? (eval { URI->new_abs($src, $fetch_url)->as_string } // '') : '';
+                my $abs_poster = length($poster) ? (eval { URI->new_abs($poster, $fetch_url)->as_string } // '') : '';
                 my $link = $abs_src || $abs_poster;
                 next unless length($link);
 
