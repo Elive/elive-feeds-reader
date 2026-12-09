@@ -1118,6 +1118,21 @@ $text_view->signal_connect('button-release-event' => sub {
     return FALSE;
 });
 
+my $btn_read = Gtk3::Button->new_with_label("Read");
+$btn_read->set_tooltip_text("Open article with web-launcher");
+$btn_read->set_sensitive(FALSE);
+$btn_read->signal_connect(clicked => sub {
+    return unless $current_item_link && $current_item_link =~ m{^https?://}i;
+    debug_log("Opening article via web-launcher: $current_item_link");
+    my $pid = fork();
+    if (defined $pid) {
+        if ($pid == 0) {
+            exec('web-launcher', $current_item_link) or POSIX::_exit(1);
+        }
+        Glib::Child->watch_add($pid, sub { });
+    }
+});
+
 $scroll_text = Gtk3::ScrolledWindow->new(undef, undef);
 $scroll_text->add($text_view);
 $scroll_text->signal_connect('size-allocate' => sub {
@@ -1131,7 +1146,15 @@ $scroll_text->signal_connect('size-allocate' => sub {
         return FALSE;
     });
 });
-$vpaned->pack2($scroll_text, TRUE, FALSE);
+
+my $overlay_content = Gtk3::Overlay->new();
+$overlay_content->add($scroll_text);
+$btn_read->set_halign('end');
+$btn_read->set_valign('start');
+$btn_read->set_margin_top(8);
+$btn_read->set_margin_end(12);
+$overlay_content->add_overlay($btn_read);
+$vpaned->pack2($overlay_content, TRUE, FALSE);
 
 # Status bar
 $statusbar = Gtk3::Statusbar->new();
@@ -2269,7 +2292,9 @@ sub display_item {
     if (!length($current_item_link) && $media_url =~ m{^https?://}i) {
         $current_item_link = $media_url;
     }
-    $btn_open_link->set_sensitive($current_item_link =~ m{^https?://}i ? TRUE : FALSE);
+    my $valid_link = $current_item_link =~ m{^https?://}i ? TRUE : FALSE;
+    $btn_open_link->set_sensitive($valid_link);
+    $btn_read->set_sensitive($valid_link);
 
     # Show plain text (Title + Link + Media + Preview + Body)
     clear_viewer_media_state();
