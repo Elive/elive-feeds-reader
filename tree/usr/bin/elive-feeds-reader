@@ -2172,6 +2172,7 @@ sub link_url_at_iter {
     my ($iter) = @_;
     return undef unless $iter;
     for my $t ($iter->get_tags()) {
+        next unless defined $t;
         my $url = $link_url_by_tag{$t};
         return $url if defined $url;
     }
