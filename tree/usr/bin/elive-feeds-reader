@@ -674,6 +674,7 @@ my $current_node_id       = undef;
 my $current_item_link     = '';
 my $displayed_item_id     = undef;
 my $displayed_media_path  = undef;
+my $displayed_media_url   = '';
 my $displayed_media_width = 0;
 my $media_resize_timer_id = undef;
 my $last_media_cleanup    = 0;
@@ -1078,7 +1079,7 @@ $text_view->signal_connect('motion-notify-event' => sub {
     my ($bx, $by) = $text_view->window_to_buffer_coords('text', int($event->x), int($event->y));
     my @res = $text_view->get_iter_at_location($bx, $by);
     my ($hit, $iter) = @res == 2 ? @res : (@res == 1 && ref($res[0])) ? (1, $res[0]) : (0, undef);
-    my $over_link = ($hit && $iter && (defined(link_url_at_iter($iter)) || $iter->has_tag($link_tag))) ? 1 : 0;
+    my $over_link = ($hit && $iter && (defined(link_url_at_iter($iter)) || defined(media_url_at_iter($iter)) || $iter->has_tag($link_tag))) ? 1 : 0;
     if ($over_link != $was_over_link) {
         $was_over_link = $over_link;
         if (my $win = $text_view->get_window('text')) {
@@ -1104,9 +1105,9 @@ $text_view->signal_connect('button-release-event' => sub {
     my ($hit, $iter) = @res == 2 ? @res : (@res == 1 && ref($res[0])) ? (1, $res[0]) : (0, undef);
     return FALSE unless $hit && $iter;
 
-    # Prefer per-URL link tags (markup rendering); fall back to the legacy
-    # plain-text link tag where the URL is the visible text itself.
-    my $url = link_url_at_iter($iter);
+    # Prefer per-URL link tags (markup rendering), then embedded media image,
+    # and fall back to the legacy plain-text link tag.
+    my $url = link_url_at_iter($iter) || media_url_at_iter($iter);
     if (!$url && $iter->has_tag($link_tag)) {
         my $start = $iter->copy();
         $start->backward_to_tag_toggle($link_tag) unless $start->starts_tag($link_tag);
@@ -1221,6 +1222,7 @@ sub clear_viewer_media_state {
     Glib::Source->remove($media_resize_timer_id) if defined $media_resize_timer_id;
     $media_resize_timer_id = undef;
     $displayed_media_path  = undef;
+    $displayed_media_url   = '';
     $displayed_media_width = 0;
     if ($text_buffer) {
         for my $name ('media_start', 'media_end') {
@@ -2191,6 +2193,19 @@ sub link_url_at_iter {
     return undef;
 }
 
+sub media_url_at_iter {
+    my ($iter) = @_;
+    return undef unless $iter && defined $displayed_media_url && $displayed_media_url =~ m{^https?://}i;
+    return undef unless defined $iter->get_pixbuf();
+    my $mark_start = $text_buffer->get_mark('media_start');
+    my $mark_end   = $text_buffer->get_mark('media_end');
+    return undef unless $mark_start && $mark_end;
+    my $s_it = $text_buffer->get_iter_at_mark($mark_start);
+    my $e_it = $text_buffer->get_iter_at_mark($mark_end);
+    return $displayed_media_url if $iter->in_range($s_it, $e_it);
+    return undef;
+}
+
 sub insert_link_text {
     my ($buffer, $iter, $label, $url) = @_;
     return unless defined $url && length($url);
@@ -2339,6 +2354,7 @@ sub display_item {
                 $text_buffer->insert($end_iter, "\n\n");
                 $text_buffer->create_mark('media_end', $end_iter, TRUE);
                 $displayed_media_path  = $cache_path;
+                $displayed_media_url   = ($media_url =~ m{^https?://}i) ? $media_url : $current_item_link;
                 $displayed_media_width = $target_w;
                 $end_iter = $text_buffer->get_end_iter();
             }
@@ -2365,6 +2381,7 @@ sub display_item {
                     $text_buffer->insert($ins_it, "\n\n");
                     $text_buffer->move_mark($mark_end, $ins_it);
                     $displayed_media_path  = $local_path;
+                    $displayed_media_url   = ($media_url =~ m{^https?://}i) ? $media_url : $current_item_link;
                     $displayed_media_width = $target_w;
                 } else {
                     clear_viewer_media_state();
